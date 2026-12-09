@@ -1,0 +1,142 @@
+/**
+ * dsh-rea-lazy-tools — 按需加载 REA MCP 工具。
+ *
+ * REA 一次注册约 300 个 mcp__rea__* 工具，完整 JSON Schema 全部进模型上下文。
+ * 本插件在每个 agent 作用域里把这类工具 restrict 掉，只留一个轻量入口工具；
+ * 入口工具提供 list / schema / call 三种操作，从全局作用域取回被隐藏工具的定义
+ * 并复用它的 executor，因此不需要第二条 MCP 连接，也不依赖 Anthropic 的
+ * defer_loading / tool-search 能力。
+ *
+ * 不 import @deepseek-ai/dsh-tools：本地 bundle 的模块解析找不到 DSH 内置包，
+ * 直接按 dsh-tools 的 defineTool 编译结果手写 registry-ready definition。
+ */
+export const inject = ['tools']
+
+const PREFIX = 'mcp__rea__'
+const META_TOOL = 'rea_lazy'
+
+/** 缓存短名、描述首行、完整定义，供 list / schema / call 使用。 */
+function reaEntries(tools) {
+  return tools.definitions()
+    .filter((def) => def.name.startsWith(PREFIX))
+    .map((def) => ({
+      full: def.name,
+      short: def.name.slice(PREFIX.length),
+      description: String(def.description || '').split('\n')[0].slice(0, 200),
+      def,
+    }))
+}
+
+function sameNames(a, b) {
+  return a.length === b.length && a.every((name, i) => name === b[i])
+}
+
+export function apply(ctx) {
+  const tools = ctx.tools
+
+  const catalog = () => reaEntries(tools)
+    .map((e) => `${e.short}: ${e.description}`)
+    .join('\n')
+
+  // 入口工具注册在插件（全局）作用域，因此所有 agent 都能看到它。
+  ctx.tools.register({
+    name: META_TOOL,
+    description:
+      '按需访问 REA 逆向工具集（约 300 个 mcp__rea__* 工具已从上下文隐藏）。'
+      + 'action=list 列出所有可用 REA 工具的短名与简述；'
+      + 'action=schema 返回指定工具的完整参数定义；'
+      + 'action=call 用短名与参数调用工具。'
+      + '不要直接调用 mcp__rea__* 前缀的工具——它们对当前会话不可见，只会报未找到。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'schema', 'call'],
+          description: 'list=列出工具目录；schema=查看工具参数；call=调用工具',
+        },
+        tool_name: {
+          type: 'string',
+          description: 'REA 工具短名（不含 mcp__rea__ 前缀）；action=schema/call 时必填',
+        },
+        arguments: {
+          type: 'object',
+          description: '传给 REA 工具的参数对象；action=call 时使用',
+        },
+      },
+      required: ['action'],
+    },
+    output: {
+      schema: {},
+      render: (_args, value) => [{
+        type: 'text',
+        text: typeof value === 'string' ? value : JSON.stringify(value, null, 2),
+      }],
+    },
+    execute(args, exec) {
+      const action = args?.action
+      if (action === 'list') return catalog()
+
+      if (action !== 'schema' && action !== 'call') {
+        throw new Error(`Unknown action: ${action}. Use list / schema / call.`)
+      }
+      const short = args?.tool_name
+      if (typeof short !== 'string' || short.length === 0) {
+        throw new Error('tool_name is required for schema/call. Use action=list to find one.')
+      }
+      const entry = reaEntries(tools).find((e) => e.short === short)
+      if (entry === undefined) {
+        throw new Error(`Unknown REA tool: ${short}. Use action=list to see available tools.`)
+      }
+      if (action === 'schema') {
+        return { name: short, description: entry.def.description, parameters: entry.def.parameters }
+      }
+      return entry.def.execute(args.arguments || {}, exec)
+    },
+  })
+
+  // agent -> { dispose }，restriction 注册在 agent.ctx 作用域。
+  const agents = new Map()
+  let denied = []
+
+  function restrictFor(agent) {
+    let rec = agents.get(agent)
+    if (rec === undefined) return
+    rec.dispose?.()
+    rec.dispose = undefined
+    if (denied.length === 0) return
+    try {
+      rec.dispose = agent.ctx.tools.restrict({ deny: denied })
+    } catch (error) {
+      // 名字尚未注册或作用域不匹配时不要静默吞掉——记在日志里便于诊断。
+      ctx.logger?.warn?.('dsh-rea-lazy-tools: restrict failed: %s', error?.message || error)
+    }
+  }
+
+  ctx.on('agent/created', ({ agent }) => {
+    if (agents.has(agent)) return
+    agents.set(agent, { dispose: undefined })
+    const names = reaEntries(tools).map((e) => e.full).sort()
+    if (!sameNames(names, denied)) denied = names
+    restrictFor(agent)
+    agent.ctx.on('agent/disposed', () => {
+      agents.get(agent)?.dispose?.()
+      agents.delete(agent)
+    })
+  })
+
+  // MCP 工具集可能在 agent 之后才注册 complete；名字变化时重建各 agent 的 restriction。
+  // restrict 自身会触发 tools/change，但名字集合不变时直接返回，不会循环。
+  ctx.on('tools/change', () => {
+    const names = reaEntries(tools).map((e) => e.full).sort()
+    if (sameNames(names, denied)) return
+    denied = names
+    for (const agent of agents.keys()) restrictFor(agent)
+  })
+
+  // 插件卸载时解除所有 restriction；agent 自身销毁时由 agent/disposed 处理。
+  ctx.effect(() => () => {
+    for (const rec of agents.values()) rec.dispose?.()
+    agents.clear()
+  })
+}

@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-rea-lazy-tools
+      name: 'dsh-rea-lazy-tools'
+      config: {}

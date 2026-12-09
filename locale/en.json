@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "REA lazy tools",
+    "description": "Hides REA MCP tool schemas from the agent context and exposes one on-demand dispatcher (list / schema / call)."
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "name": "dsh-rea-lazy-tools",
+  "version": "1.0.0",
+  "private": true,
+  "description": "On-demand loading for REA MCP tools in DeepSeek Harness: hides REA tool schemas from agent context and exposes a single dispatcher.",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md", "LICENSE"],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" }
+  }
+}
