@@ -1,7 +1,7 @@
 /**
  * dsh-rea-lazy-tools — 按需加载 REA MCP 工具。
  *
- * REA 一次注册约 300 个 mcp__rea__* 工具，完整 JSON Schema 全部进模型上下文。
+ * REA 一次注册数百个 mcp__rea__* 工具（7.1.0 实测 285 个），完整 JSON Schema 全部进模型上下文。
  * 本插件在每个 agent 作用域里把这类工具 restrict 掉，只留一个轻量入口工具；
  * 入口工具提供 list / schema / call 三种操作，从全局作用域取回被隐藏工具的定义
  * 并复用它的 executor，因此不需要第二条 MCP 连接，也不依赖 Anthropic 的
@@ -25,6 +25,7 @@ function reaEntries(tools) {
       description: String(def.description || '').split('\n')[0].slice(0, 200),
       def,
     }))
+    .sort((left, right) => left.short.localeCompare(right.short))
 }
 
 function sameNames(a, b) {
@@ -34,16 +35,23 @@ function sameNames(a, b) {
 export function apply(ctx) {
   const tools = ctx.tools
 
-  const catalog = () => reaEntries(tools)
-    .map((e) => `${e.short}: ${e.description}`)
-    .join('\n')
+  const findEntry = (short) => reaEntries(tools).find((entry) => entry.short === short)
+
+  const catalog = (query) => {
+    const needle = typeof query === 'string' ? query.trim().toLowerCase() : ''
+    const entries = reaEntries(tools).filter((entry) => needle === ''
+      || entry.short.toLowerCase().includes(needle)
+      || entry.description.toLowerCase().includes(needle))
+    if (entries.length === 0) return `No REA tool matches "${query}". Call action=list without query to see everything.`
+    return entries.map((entry) => `${entry.short}: ${entry.description}`).join('\n')
+  }
 
   // 入口工具注册在插件（全局）作用域，因此所有 agent 都能看到它。
   ctx.tools.register({
     name: META_TOOL,
     description:
-      '按需访问 REA 逆向工具集（约 300 个 mcp__rea__* 工具已从上下文隐藏）。'
-      + 'action=list 列出所有可用 REA 工具的短名与简述；'
+      '按需访问 REA 逆向工具集（数百个 mcp__rea__* 工具已从上下文隐藏）。'
+      + 'action=list 列出所有可用 REA 工具的短名与简述（可选 query 过滤）；'
       + 'action=schema 返回指定工具的完整参数定义；'
       + 'action=call 用短名与参数调用工具。'
       + '不要直接调用 mcp__rea__* 前缀的工具——它们对当前会话不可见，只会报未找到。',
@@ -59,6 +67,10 @@ export function apply(ctx) {
           type: 'string',
           description: 'REA 工具短名（不含 mcp__rea__ 前缀）；action=schema/call 时必填',
         },
+        query: {
+          type: 'string',
+          description: 'action=list 时可选的过滤词，按短名或描述子串匹配',
+        },
         arguments: {
           type: 'object',
           description: '传给 REA 工具的参数对象；action=call 时使用',
@@ -68,14 +80,27 @@ export function apply(ctx) {
     },
     output: {
       schema: {},
-      render: (_args, value) => [{
-        type: 'text',
-        text: typeof value === 'string' ? value : JSON.stringify(value, null, 2),
-      }],
+      // 复用原工具的 render：模型看到的文本与直接调用 MCP 工具完全一致，
+      // 不会把 content/structuredContent 再包一层 JSON 转义。
+      render(args, value) {
+        const entry = args?.action === 'call' ? findEntry(args.tool_name) : undefined
+        if (typeof entry?.def.render === 'function') return entry.def.render(args.arguments ?? {}, value)
+        return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }]
+      },
+      // 图片等二进制内容由原工具定义投影成持久附件；exec 原样传给它的 execute，
+      // 所以 WeakMap 里记录的执行上下文与这里的投影查找仍是同一个对象。
+      projectContent(exec, result) {
+        const args = exec?.arguments
+        if (args?.action !== 'call' || typeof args.tool_name !== 'string') return undefined
+        const entry = findEntry(args.tool_name)
+        return typeof entry?.def.projectContent === 'function'
+          ? entry.def.projectContent(exec, result)
+          : undefined
+      },
     },
     execute(args, exec) {
       const action = args?.action
-      if (action === 'list') return catalog()
+      if (action === 'list') return catalog(args?.query)
 
       if (action !== 'schema' && action !== 'call') {
         throw new Error(`Unknown action: ${action}. Use list / schema / call.`)
@@ -84,7 +109,7 @@ export function apply(ctx) {
       if (typeof short !== 'string' || short.length === 0) {
         throw new Error('tool_name is required for schema/call. Use action=list to find one.')
       }
-      const entry = reaEntries(tools).find((e) => e.short === short)
+      const entry = findEntry(short)
       if (entry === undefined) {
         throw new Error(`Unknown REA tool: ${short}. Use action=list to see available tools.`)
       }
