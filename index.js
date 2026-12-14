@@ -9,16 +9,49 @@
  *
  * 不 import @deepseek-ai/dsh-tools：本地 bundle 的模块解析找不到 DSH 内置包，
  * 直接按 dsh-tools 的 defineTool 编译结果手写 registry-ready definition。
+ *
+ * 兼容性（DSH 0.3.0-rc.2 起）：
+ * - ToolRegistry 的只读接口是 getAll(scope?)，ToolsService 不再有 definitions()；
+ *   两种都探测，老版本仍可跑。
+ * - ToolDefinition 的文本投影从顶层 render 移到 output.render；
+ *   projectContent 仍在顶层。这里对所有入口做形态探测。
+ * - tools/change 是 emit 事件，任一监听器抛错会被聚合成 AggregateError，
+ *   连带让必需插件启动失败（0.3.0 上曾因此整机起不来）。
+ *   所以本插件的所有监听器都必须自己吞掉异常，只记日志。
  */
 export const inject = ['tools']
 
 const PREFIX = 'mcp__rea__'
 const META_TOOL = 'rea_lazy'
 
+/**
+ * 读当前可见的工具定义。
+ * @param tools - ctx.tools
+ * @param onError - 读取失败时的告警回调；失败返回空集，绝不向上抛。
+ */
+function allDefinitions(tools, onError) {
+  try {
+    if (typeof tools?.getAll === 'function') return tools.getAll()
+    if (typeof tools?.definitions === 'function') return tools.definitions()
+    return []
+  } catch (error) {
+    onError?.(error)
+    return []
+  }
+}
+
+/** 取工具定义的模型文本投影，兼容 render 在顶层（0.2.x）与 output.render（0.3.x）两种形态。 */
+function renderOf(definition) {
+  const nested = definition?.output?.render
+  if (typeof nested === 'function') return nested
+  const legacy = definition?.render
+  return typeof legacy === 'function' ? legacy : undefined
+}
+
 /** 缓存短名、描述首行、完整定义，供 list / schema / call 使用。 */
-function reaEntries(tools) {
-  return tools.definitions()
-    .filter((def) => def.name.startsWith(PREFIX))
+function reaEntries(tools, onError) {
+  return allDefinitions(tools, onError)
+    .filter((def) => typeof def?.name === 'string' && def.name.startsWith(PREFIX))
     .map((def) => ({
       full: def.name,
       short: def.name.slice(PREFIX.length),
@@ -35,15 +68,20 @@ function sameNames(a, b) {
 export function apply(ctx) {
   const tools = ctx.tools
 
-  const findEntry = (short) => reaEntries(tools).find((entry) => entry.short === short)
+  const warn = (message, error) => {
+    ctx.logger?.warn?.(`dsh-rea-lazy-tools: ${message}: ${error?.message || error}`)
+  }
+
+  const entries = () => reaEntries(tools, (error) => warn('tool enumeration failed', error))
+  const findEntry = (short) => entries().find((entry) => entry.short === short)
 
   const catalog = (query) => {
     const needle = typeof query === 'string' ? query.trim().toLowerCase() : ''
-    const entries = reaEntries(tools).filter((entry) => needle === ''
+    const list = entries().filter((entry) => needle === ''
       || entry.short.toLowerCase().includes(needle)
       || entry.description.toLowerCase().includes(needle))
-    if (entries.length === 0) return `No REA tool matches "${query}". Call action=list without query to see everything.`
-    return entries.map((entry) => `${entry.short}: ${entry.description}`).join('\n')
+    if (list.length === 0) return `No REA tool matches "${query}". Call action=list without query to see everything.`
+    return list.map((entry) => `${entry.short}: ${entry.description}`).join('\n')
   }
 
   // 入口工具注册在插件（全局）作用域，因此所有 agent 都能看到它。
@@ -84,19 +122,21 @@ export function apply(ctx) {
       // 不会把 content/structuredContent 再包一层 JSON 转义。
       render(args, value) {
         const entry = args?.action === 'call' ? findEntry(args.tool_name) : undefined
-        if (typeof entry?.def.render === 'function') return entry.def.render(args.arguments ?? {}, value)
+        const render = renderOf(entry?.def)
+        if (render !== undefined) return render(args.arguments ?? {}, value)
         return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }]
       },
-      // 图片等二进制内容由原工具定义投影成持久附件；exec 原样传给它的 execute，
-      // 所以 WeakMap 里记录的执行上下文与这里的投影查找仍是同一个对象。
-      projectContent(exec, result) {
-        const args = exec?.arguments
-        if (args?.action !== 'call' || typeof args.tool_name !== 'string') return undefined
-        const entry = findEntry(args.tool_name)
-        return typeof entry?.def.projectContent === 'function'
-          ? entry.def.projectContent(exec, result)
-          : undefined
-      },
+    },
+    // 图片等二进制内容由原工具定义投影成持久附件；exec 原样传给它的 execute，
+    // 所以 WeakMap 里记录的执行上下文与这里的投影查找仍是同一个对象。
+    // 0.3.0 起 projectContent 是 ToolDefinition 的顶层字段，放进 output 会被忽略。
+    projectContent(exec, result) {
+      const args = exec?.arguments
+      if (args?.action !== 'call' || typeof args.tool_name !== 'string') return undefined
+      const entry = findEntry(args.tool_name)
+      return typeof entry?.def.projectContent === 'function'
+        ? entry.def.projectContent(exec, result)
+        : undefined
     },
     execute(args, exec) {
       const action = args?.action
@@ -125,38 +165,54 @@ export function apply(ctx) {
   let denied = []
 
   function restrictFor(agent) {
-    let rec = agents.get(agent)
-    if (rec === undefined) return
-    rec.dispose?.()
-    rec.dispose = undefined
-    if (denied.length === 0) return
     try {
+      let rec = agents.get(agent)
+      if (rec === undefined) return
+      rec.dispose?.()
+      rec.dispose = undefined
+      if (denied.length === 0) return
       rec.dispose = agent.ctx.tools.restrict({ deny: denied })
     } catch (error) {
       // 名字尚未注册或作用域不匹配时不要静默吞掉——记在日志里便于诊断。
-      ctx.logger?.warn?.('dsh-rea-lazy-tools: restrict failed: %s', error?.message || error)
+      warn('restrict failed', error)
     }
   }
 
   ctx.on('agent/created', ({ agent }) => {
-    if (agents.has(agent)) return
-    agents.set(agent, { dispose: undefined })
-    const names = reaEntries(tools).map((e) => e.full).sort()
-    if (!sameNames(names, denied)) denied = names
-    restrictFor(agent)
-    agent.ctx.on('agent/disposed', () => {
+    try {
+      if (agents.has(agent)) return
+      agents.set(agent, { dispose: undefined })
+      const names = entries().map((e) => e.full).sort()
+      if (!sameNames(names, denied)) denied = names
+      restrictFor(agent)
+    } catch (error) {
+      warn('agent/created hook failed', error)
+    }
+  })
+
+  // 统一在插件作用域收 disposed：agent 作用域的监听器会在销毁时先被 unwind，
+  // 收不到自己那次 disposed，导致 Map 一直持有已经消失的 agent。
+  ctx.on('agent/disposed', ({ agent }) => {
+    try {
       agents.get(agent)?.dispose?.()
+    } catch (error) {
+      warn('restriction dispose failed', error)
+    } finally {
       agents.delete(agent)
-    })
+    }
   })
 
   // MCP 工具集可能在 agent 之后才注册 complete；名字变化时重建各 agent 的 restriction。
   // restrict 自身会触发 tools/change，但名字集合不变时直接返回，不会循环。
   ctx.on('tools/change', () => {
-    const names = reaEntries(tools).map((e) => e.full).sort()
-    if (sameNames(names, denied)) return
-    denied = names
-    for (const agent of agents.keys()) restrictFor(agent)
+    try {
+      const names = entries().map((e) => e.full).sort()
+      if (sameNames(names, denied)) return
+      denied = names
+      for (const agent of agents.keys()) restrictFor(agent)
+    } catch (error) {
+      warn('tools/change hook failed', error)
+    }
   })
 
   // 插件卸载时解除所有 restriction；agent 自身销毁时由 agent/disposed 处理。

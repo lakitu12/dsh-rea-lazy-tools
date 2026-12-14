@@ -19,9 +19,21 @@ REA MCP 一次注册数百个 `mcp__rea__*` 工具，完整的 JSON Schema 会�
 
 ## 要求
 
-- DeepSeek Harness 0.2.2-rc.1 或更新版本（实测 0.2.2-rc.5）。
+- DeepSeek Harness 0.2.2-rc.1 或更新版本（实测 0.2.2-rc.5 与 0.3.0-rc.2）。
 - profile 中已配置 REA MCP 服务，工具名以 `mcp__rea__` 开头。
 - 不依赖模型是否支持 tool search 或 `defer_loading`。
+
+## DSH 0.3 的接口变更（v1.2.0）
+
+DSH 0.3.0-rc.2 改了工具注册表的两处形态，v1.1.0 会因此在启动阶段直接抛错，并且拖垮必需插件：
+
+- `ToolsService` 不再提供 `definitions()`，只读入口改为 `getAll(scope?)`。
+- `ToolDefinition` 的文本投影从顶层 `render` 移到 `output.render`；`projectContent` 仍在顶层。
+- `tools/change` 是 emit 事件，任一监听器抛错会被聚合成 `AggregateError`，让必需插件启动失败。因此本插件的监听器全部自行吞异常并记日志，绝不让枚举失败放大成启动失败。
+
+v1.2.0 对新旧两套形态都做了探测，可以同时跑在 0.2.x 与 0.3.x 上。
+
+另外，DSH 0.3 的 MCP 客户端内置了服务端级的 `toolLoading: on-demand`，由 `load_tools` 按需把工具加载进当前 agent。它和本插件的取舍不同：原生方案加载后 schema 常驻上下文，本插件则始终不进上下文、每次经 `rea_lazy` 间接调用。REA 这种工具量极大的服务仍然适合本插件，工具量小的服务直接用原生开关即可。
 
 ## 兼容性
 
