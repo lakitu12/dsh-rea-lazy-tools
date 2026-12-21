@@ -1,7 +1,7 @@
 /**
  * dsh-rea-lazy-tools — 按需加载 REA MCP 工具。
  *
- * REA 一次注册数百个 mcp__rea__* 工具（7.1.0 实测 285 个），完整 JSON Schema 全部进模型上下文。
+ * REA 一次注册数百个 mcp__rea__* 工具（7.2.0 实测 288 个），完整 JSON Schema 全部进模型上下文。
  * 本插件在每个 agent 作用域里把这类工具 restrict 掉，只留一个轻量入口工具；
  * 入口工具提供 list / schema / call 三种操作，从全局作用域取回被隐藏工具的定义
  * 并复用它的 executor，因此不需要第二条 MCP 连接，也不依赖 Anthropic 的
